@@ -241,6 +241,16 @@ class MainActivity : Activity() {
                 return true
             }
 
+            KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN,
+            KeyEvent.KEYCODE_PAGE_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
+                if (down) {
+                    val sign = if (event.keyCode == KeyEvent.KEYCODE_PAGE_DOWN ||
+                        event.keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN) 1f else -1f
+                    scrollAtCursor(0f, sign * webView.height * 0.8f)
+                }
+                return true
+            }
+
             KeyEvent.KEYCODE_MENU -> {
                 if (up) showMenu()
                 return true
@@ -346,23 +356,46 @@ class MainActivity : Activity() {
         handler.postDelayed(hideCursorRunnable, CURSOR_HIDE_MS)
     }
 
-    /** Scorre l'elemento scrollabile sotto il cursore (o l'intera pagina). Coordinate in pixel fisici. */
+    /**
+     * Scorre la pagina. Coordinate e distanze in pixel fisici.
+     * Ordine dei tentativi (in JavaScript): elemento sotto il cursore, elemento al centro dello
+     * schermo (tipico dei popup), pagina intera, il riquadro scorrevole visibile più grande.
+     * Se nessuno si muove (es. popup dentro un iframe di un altro sito) simula un trascinamento
+     * col dito al centro dello schermo, che Chromium instrada anche dentro gli iframe.
+     */
     private fun scrollAtCursor(dx: Float, dy: Float) {
-        val js = String.format(
-            Locale.US,
-            "(function(x,y,dx,dy){var r=window.devicePixelRatio||1;x/=r;y/=r;dx/=r;dy/=r;" +
-                "var e=document.elementFromPoint(x,y);" +
-                "while(e&&e!==document.body&&e!==document.documentElement){" +
-                "var s=getComputedStyle(e);" +
-                "var cy=dy&&/(auto|scroll)/.test(s.overflowY)&&e.scrollHeight>e.clientHeight;" +
-                "var cx=dx&&/(auto|scroll)/.test(s.overflowX)&&e.scrollWidth>e.clientWidth;" +
-                "if(cx||cy){var t=e.scrollTop,l=e.scrollLeft;e.scrollBy(dx,dy);" +
-                "if(e.scrollTop!==t||e.scrollLeft!==l)return;}" +
-                "e=e.parentElement;}" +
-                "window.scrollBy(dx,dy);})(%.1f,%.1f,%.1f,%.1f);",
-            cursor.cx, cursor.cy, dx, dy
-        )
-        webView.evaluateJavascript(js, null)
+        val args = String.format(Locale.US, "%.1f,%.1f,%.1f,%.1f", cursor.cx, cursor.cy, dx, dy)
+        webView.evaluateJavascript(SCROLL_JS.replace("__ARGS__", args)) { result ->
+            if (result == null || result == "\"none\"" || result == "null") nativeSwipe(dx, dy)
+        }
+    }
+
+    /** Trascinamento simulato al centro del WebView (il "dito" va in senso opposto allo scorrimento). */
+    private fun nativeSwipe(dx: Float, dy: Float) {
+        val d = resources.displayMetrics.density
+        val minDist = 24f * d   // oltre la soglia di "tocco", così non diventa un clic
+        fun boost(v: Float) = if (v == 0f) 0f else Math.copySign(maxOf(Math.abs(v), minDist), v)
+        val mx = boost(dx)
+        val my = boost(dy)
+        val sx = webView.width / 2f
+        val sy = webView.height / 2f
+        val t0 = SystemClock.uptimeMillis()
+
+        fun send(action: Int, x: Float, y: Float, t: Long) {
+            val e = MotionEvent.obtain(t0, t, action, x, y, 0)
+            e.source = InputDevice.SOURCE_TOUCHSCREEN
+            webView.dispatchTouchEvent(e)
+            e.recycle()
+        }
+
+        val steps = 5
+        send(MotionEvent.ACTION_DOWN, sx, sy, t0)
+        for (i in 1..steps) {
+            send(MotionEvent.ACTION_MOVE, sx - mx * i / steps, sy - my * i / steps, t0 + i * 16L)
+        }
+        // breve pausa prima di "alzare il dito": niente effetto lancio incontrollato
+        send(MotionEvent.ACTION_MOVE, sx - mx, sy - my, t0 + steps * 16L + 80L)
+        send(MotionEvent.ACTION_UP, sx - mx, sy - my, t0 + steps * 16L + 90L)
     }
 
     /** Simula un tocco sul WebView nella posizione del cursore. */
@@ -545,5 +578,40 @@ class MainActivity : Activity() {
         private const val LONG_PRESS_REPEATS = 12   // ~0,6 s tenendo premuto OK
         private const val SCROLL_FACTOR = 2.5f
         private const val CURSOR_HIDE_MS = 5000L
+
+        /** Vedi scrollAtCursor. Restituisce 'el' | 'center' | 'page' | 'big' | 'none'. */
+        private val SCROLL_JS = """
+            (function(x,y,dx,dy){
+              var r=window.devicePixelRatio||1;x/=r;y/=r;dx/=r;dy/=r;
+              var W=window.innerWidth,H=window.innerHeight;
+              function deep(px,py){var e=document.elementFromPoint(px,py);
+                while(e&&e.shadowRoot&&e.shadowRoot.elementFromPoint){var i=e.shadowRoot.elementFromPoint(px,py);if(!i||i===e)break;e=i;}
+                return e;}
+              function up(e){if(e.parentElement)return e.parentElement;var n=e.getRootNode?e.getRootNode():null;return n&&n.host?n.host:null;}
+              function can(e){if(!e||e.nodeType!==1)return false;
+                var oy=dy&&e.scrollHeight>e.clientHeight+1&&(dy>0?e.scrollTop+e.clientHeight<e.scrollHeight-1:e.scrollTop>0);
+                var ox=dx&&e.scrollWidth>e.clientWidth+1&&(dx>0?e.scrollLeft+e.clientWidth<e.scrollWidth-1:e.scrollLeft>0);
+                if(!oy&&!ox)return false;var s=getComputedStyle(e);
+                return (oy&&/(auto|scroll|overlay)/.test(s.overflowY))||(ox&&/(auto|scroll|overlay)/.test(s.overflowX));}
+              function tryEl(e){var t=e.scrollTop,l=e.scrollLeft;e.scrollBy(dx,dy);return e.scrollTop!==t||e.scrollLeft!==l;}
+              function fromPoint(px,py){var e=deep(px,py);
+                while(e&&e!==document.body&&e!==document.documentElement){if(can(e)&&tryEl(e)){window.__sbEl=e;return true;}e=up(e);}
+                return false;}
+              function area(e){var b=e.getBoundingClientRect();
+                var w=Math.min(b.right,W)-Math.max(b.left,0),h=Math.min(b.bottom,H)-Math.max(b.top,0);
+                return (w>0&&h>0)?w*h:0;}
+              if(fromPoint(Math.min(Math.max(x,1),W-2),Math.min(Math.max(y,1),H-2)))return 'el';
+              if(fromPoint(W/2,H/2))return 'center';
+              var sx=window.scrollX,sy=window.scrollY;window.scrollBy(dx,dy);
+              if(window.scrollX!==sx||window.scrollY!==sy)return 'page';
+              var c=window.__sbEl;if(c&&c.isConnected&&area(c)>0&&can(c)&&tryEl(c))return 'big';
+              var best=null,ba=0,n=0;
+              (function walk(root){var all=root.querySelectorAll('*');
+                for(var i=0;i<all.length&&n<8000;i++){var e=all[i];n++;if(e.shadowRoot)walk(e.shadowRoot);
+                  if(e.scrollHeight>e.clientHeight+1||e.scrollWidth>e.clientWidth+1){var a=area(e);if(a>ba&&can(e)){ba=a;best=e;}}}})(document);
+              if(best&&tryEl(best)){window.__sbEl=best;return 'big';}
+              return 'none';
+            })(__ARGS__)
+        """.trimIndent()
     }
 }
