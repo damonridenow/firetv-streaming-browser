@@ -1,26 +1,36 @@
 # Streaming Browser per Fire TV
 
 Browser a scheda singola per Amazon Fire TV Stick, pensato per lo streaming e usabile interamente col telecomando.
-Si apre sempre sulla pagina iniziale che imposti tu. Non ha barra degli indirizzi, preferiti, cronologia né schede.
+Si apre su una home con 8 riquadri dei tuoi siti. Non ha barra degli indirizzi, cronologia né schede.
 
-## Comandi del telecomando
+## Home
+
+All'avvio si apre una schermata con **8 riquadri**, uno per ogni sito salvato, ognuno con la sua icona.
 
 | Tasto | Azione |
 |---|---|
-| Frecce | Muovono il cursore (tenendo premuto accelera). Al bordo dello schermo la pagina scorre |
+| Frecce | Scegli il riquadro |
+| OK | Apri il sito (su un riquadro vuoto: aggiungi un sito) |
+| OK tenuto premuto, oppure ≡ (Menu) | Apri, Rinomina, Cambia indirizzo, Sposta, Elimina |
+| Indietro (due volte) | Esci |
+
+**Per aggiungere un sito senza scrivere l'indirizzo:** aprilo, poi scegli Menu → *Aggiungi questa pagina alla home*.
+**Per spostare un riquadro:** scegli *Sposta*, muovilo con le frecce e conferma con OK.
+
+## Nei siti
+
+| Tasto | Azione |
+|---|---|
+| Frecce | Muovono il cursore (tenendo premuto accelera). Al bordo dello schermo la pagina scorre, anche dentro i popup |
 | OK (centrale) | Clic. Su un campo di testo si apre la tastiera |
-| OK tenuto premuto, oppure ≡ (Menu) | Menu: pagina iniziale, ricarica, imposta pagina iniziale, versione desktop/mobile, esci |
-| Indietro | Pagina precedente. Sulla prima pagina premilo due volte per uscire |
+| OK tenuto premuto, oppure ≡ (Menu) | Menu: torna alla home, ricarica, aggiungi alla home, versione desktop/mobile, esci |
+| Indietro | Pagina precedente. Sulla prima pagina del sito torna alla home |
+| Canale/Pagina su e giù | Scorre di una schermata |
 | ⏯ / ⏪ / ⏩ | Play/pausa, -10 s, +10 s sul video della pagina |
 
 **A schermo intero:** ◀ ▶ = -10 s / +10 s, OK = play/pausa, Indietro = esci dallo schermo intero.
 
 Il cursore sparisce dopo 5 secondi di inattività e ricompare quando premi una freccia.
-
-## Pagina iniziale
-
-- Al primo avvio l'app chiede l'indirizzo, per esempio `raiplay.it`.
-- Per cambiarlo: Menu → *Imposta pagina iniziale…*. Puoi scriverlo oppure scegliere **Usa pagina attuale**, che salva la pagina che stai guardando senza dover digitare.
 
 ## Compilazione
 

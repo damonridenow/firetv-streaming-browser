@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -30,26 +31,36 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Toast
 import java.util.Locale
 
 /**
- * Browser a scheda singola per Fire TV.
+ * Browser a scheda singola per Fire TV, con una home di 8 riquadri.
  *
- * Telecomando:
+ * Home: frecce = scegli riquadro, OK = apri, OK tenuto premuto / ≡ = modifica, Indietro x2 = esci.
+ *
+ * Nei siti:
  *  - Frecce: muovono il cursore (accelera tenendo premuto; al bordo scorre la pagina)
  *  - OK (centrale): clic
  *  - OK tenuto premuto / tasto Menu (≡): menu
- *  - Indietro: pagina precedente (due volte sulla prima pagina = esci)
+ *  - Indietro: pagina precedente (sulla prima pagina del sito = torna alla home)
  *  - Play/Pausa, Riavvolgi, Avanti: controllano il video della pagina
  *  - A schermo intero: ◀ ▶ = -10s / +10s, OK = play/pausa, Indietro = esci dallo schermo intero
  */
-class MainActivity : Activity() {
+class MainActivity : Activity(), HomeView.Listener {
 
     private lateinit var root: FrameLayout
     private lateinit var webView: WebView
     private lateinit var cursor: CursorView
+    private lateinit var home: HomeView
     private lateinit var prefs: SharedPreferences
+
+    private lateinit var shortcuts: MutableList<Shortcut?>
+    private var lastTile = 0
+    private var clearHistoryOnBlank = false
+    private var lastIcon: Bitmap? = null
+    private var lastIconHost: String? = null
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -73,30 +84,16 @@ class MainActivity : Activity() {
         root.setBackgroundColor(Color.BLACK)
         webView = WebView(this)
         cursor = CursorView(this)
+        home = HomeView(this, this)
         root.addView(webView, matchParent())
         root.addView(cursor, matchParent())
+        root.addView(home, matchParent())
         setContentView(root)
         hideSystemUi()
 
+        shortcuts = ShortcutStore.load(this)
         setupWebView()
-        webView.requestFocus()
-
-        if (savedInstanceState != null) {
-            webView.restoreState(savedInstanceState)
-        } else {
-            val home = Prefs.homeUrl(prefs)
-            if (home == null) {
-                showHomeDialog(firstRun = true)
-            } else {
-                webView.loadUrl(home)
-            }
-        }
-        showCursor()
-    }
-
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        showHome()
     }
 
     override fun onResume() {
@@ -159,6 +156,15 @@ class MainActivity : Activity() {
             @Deprecated("Necessario per Fire OS 5 (API 22)")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean =
                 blockNonWebScheme(url?.substringBefore(':', ""))
+
+            // Tornando alla home si carica about:blank e si azzera la cronologia:
+            // ogni sito aperto da un riquadro parte con la cronologia pulita.
+            override fun onPageFinished(view: WebView?, url: String?) {
+                if (clearHistoryOnBlank && url == "about:blank") {
+                    clearHistoryOnBlank = false
+                    view?.clearHistory()
+                }
+            }
         }
 
         webView.webChromeClient = object : WebChromeClient() {
@@ -177,6 +183,13 @@ class MainActivity : Activity() {
 
             override fun onHideCustomView() {
                 exitFullscreen()
+            }
+
+            // Icona del sito ricevuta durante la navigazione: riserva se il download non riesce
+            override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                if (icon == null) return
+                lastIcon = icon
+                lastIconHost = view?.url?.let { Uri.parse(it).host }
             }
 
             // Evita l'icona grigia di "play" prima che il video parta
@@ -214,6 +227,7 @@ class MainActivity : Activity() {
         // I tasti inviati dalla tastiera a schermo (es. Invio) vanno direttamente al sito
         if (event.deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD) return super.dispatchKeyEvent(event)
 
+        if (isHomeVisible()) return handleHomeKey(event)
         if (customView != null) return handleFullscreenKey(event)
 
         val down = event.action == KeyEvent.ACTION_DOWN
@@ -296,18 +310,251 @@ class MainActivity : Activity() {
         return true
     }
 
+    /** Indietro nei siti: pagina precedente, oppure home se siamo alla prima pagina del sito. */
     private fun handleBack() {
-        if (webView.canGoBack()) {
+        val history = webView.copyBackForwardList()
+        val idx = history.currentIndex
+        val previous = if (idx > 0) history.getItemAtIndex(idx - 1)?.url else null
+        if (previous != null && previous != "about:blank") {
             webView.goBack()
+        } else {
+            showHome()
+        }
+    }
+
+    // ---------------------------------------------------------------- home
+
+    private fun isHomeVisible() = home.visibility == View.VISIBLE
+
+    private fun showHome() {
+        exitFullscreen()
+        home.setMoveMode(-1)
+        home.render(shortcuts)
+        home.visibility = View.VISIBLE
+        cursor.visibility = View.GONE
+        webView.visibility = View.INVISIBLE   // non deve ricevere il fuoco sotto la home
+        clearHistoryOnBlank = true
+        webView.loadUrl("about:blank")         // ferma video e audio del sito
+        home.post { home.focusTile(lastTile) }
+    }
+
+    private fun hideHome() {
+        home.setMoveMode(-1)
+        home.visibility = View.GONE
+        webView.visibility = View.VISIBLE
+        cursor.visibility = View.VISIBLE
+        webView.requestFocus()
+        showCursor()
+    }
+
+    private fun openTile(index: Int) {
+        val s = shortcuts[index] ?: return
+        lastTile = index
+        hideHome()
+        webView.loadUrl(s.url)
+    }
+
+    private fun handleHomeKey(event: KeyEvent): Boolean {
+        val down = event.action == KeyEvent.ACTION_DOWN
+        val up = event.action == KeyEvent.ACTION_UP
+        val code = event.keyCode
+
+        // Modalità "sposta riquadro"
+        if (home.moveIndex >= 0) {
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> if (down) moveTileBy(-1)
+                KeyEvent.KEYCODE_DPAD_RIGHT -> if (down) moveTileBy(1)
+                KeyEvent.KEYCODE_DPAD_UP -> if (down) moveTileBy(-4)
+                KeyEvent.KEYCODE_DPAD_DOWN -> if (down) moveTileBy(4)
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU -> if (up) {
+                    lastTile = home.moveIndex
+                    home.setMoveMode(-1)
+                    showToast("Posizione salvata")
+                }
+                else -> return super.dispatchKeyEvent(event)
+            }
+            return true
+        }
+
+        when (code) {
+            KeyEvent.KEYCODE_BACK -> {
+                if (up) {
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastBackPress < 2000) {
+                        finish()
+                    } else {
+                        lastBackPress = now
+                        showToast("Premi di nuovo Indietro per uscire")
+                    }
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_MENU -> {
+                if (up) {
+                    val i = home.focusedIndex()
+                    if (i >= 0) onTileLongClick(i)
+                }
+                return true
+            }
+        }
+        // Frecce e OK: navigazione standard tra i riquadri (clic e pressione lunga gestiti da HomeView)
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun moveTileBy(delta: Int) {
+        val from = home.moveIndex
+        val to = from + delta
+        if (to !in 0 until ShortcutStore.SLOTS) return
+        if ((delta == 1 || delta == -1) && to / 4 != from / 4) return   // niente salti di riga con ◀ ▶
+        val tmp = shortcuts[from]
+        shortcuts[from] = shortcuts[to]
+        shortcuts[to] = tmp
+        ShortcutStore.save(this, shortcuts)
+        home.render(shortcuts)
+        home.setMoveMode(to)
+        home.focusTile(to)
+    }
+
+    override fun onTileClick(index: Int) {
+        if (shortcuts[index] == null) showAddDialog(index) else openTile(index)
+    }
+
+    override fun onTileLongClick(index: Int) {
+        val s = shortcuts[index]
+        if (s == null) {
+            showAddDialog(index)
             return
         }
-        val now = SystemClock.uptimeMillis()
-        if (now - lastBackPress < 2000) {
-            finish()
-        } else {
-            lastBackPress = now
-            showToast("Premi di nuovo Indietro per uscire")
+        val items = arrayOf("Apri", "Rinomina", "Cambia indirizzo", "Sposta", "Elimina")
+        dialogBuilder()
+            .setTitle(s.name)
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> openTile(index)
+                    1 -> showTextDialog("Rinomina", null, s.name, InputType.TYPE_CLASS_TEXT) { text ->
+                        val cur = shortcuts[index] ?: return@showTextDialog
+                        shortcuts[index] = cur.copy(name = text.ifBlank { ShortcutStore.nameFromUrl(cur.url) })
+                        saveAndRender()
+                    }
+                    2 -> showTextDialog("Cambia indirizzo", "Es. raiplay.it", s.url, URL_INPUT) { text ->
+                        val url = Prefs.normalizeUrl(text) ?: return@showTextDialog
+                        val cur = shortcuts[index] ?: return@showTextDialog
+                        shortcuts[index] = cur.copy(url = url)
+                        saveAndRender()
+                        fetchIcon(index, url)
+                    }
+                    3 -> {
+                        home.focusTile(index)
+                        home.setMoveMode(index)
+                    }
+                    4 -> dialogBuilder()
+                        .setTitle("Eliminare \"${s.name}\"?")
+                        .setPositiveButton("Elimina") { _, _ ->
+                            ShortcutStore.deleteIcon(this, shortcuts[index]?.icon)
+                            shortcuts[index] = null
+                            saveAndRender()
+                        }
+                        .setNegativeButton("Annulla", null)
+                        .show()
+                }
+            }
+            .show()
+    }
+
+    /** Riquadro vuoto: chiede indirizzo e nome. */
+    private fun showAddDialog(index: Int) {
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val urlInput = EditText(this).apply {
+            hint = "Indirizzo (es. raiplay.it)"
+            inputType = URL_INPUT
+            imeOptions = EditorInfo.IME_ACTION_NEXT
+            setSingleLine(true)
         }
+        val nameInput = EditText(this).apply {
+            hint = "Nome (facoltativo)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, 0)
+            addView(urlInput)
+            addView(nameInput)
+        }
+        dialogBuilder()
+            .setTitle("Nuovo riquadro")
+            .setView(box)
+            .setPositiveButton("Salva") { _, _ ->
+                val url = Prefs.normalizeUrl(urlInput.text.toString()) ?: return@setPositiveButton
+                val name = nameInput.text.toString().trim().ifEmpty { ShortcutStore.nameFromUrl(url) }
+                shortcuts[index] = Shortcut(name, url)
+                saveAndRender()
+                home.focusTile(index)
+                fetchIcon(index, url)
+            }
+            .setNegativeButton("Annulla", null)
+            .show()
+    }
+
+    /** Dal menu del browser: aggiunge la pagina attuale alla home senza digitare l'indirizzo. */
+    private fun addCurrentPageToHome() {
+        val url = webView.url
+        if (url == null || !url.startsWith("http")) {
+            showToast("Nessuna pagina da aggiungere")
+            return
+        }
+        if (shortcuts.any { it?.url == url }) {
+            showToast("Questa pagina è già nella home")
+            return
+        }
+        val free = shortcuts.indexOfFirst { it == null }
+        if (free >= 0) {
+            askNameAndSave(free, url)
+        } else {
+            // Home piena: si sceglie quale riquadro sostituire
+            val names = shortcuts.mapIndexed { i, s -> "${i + 1}. ${s?.name ?: ""}" }.toTypedArray()
+            dialogBuilder()
+                .setTitle("Home piena: quale riquadro sostituire?")
+                .setItems(names) { _, which -> askNameAndSave(which, url) }
+                .setNegativeButton("Annulla", null)
+                .show()
+        }
+    }
+
+    private fun askNameAndSave(index: Int, url: String) {
+        val title = webView.title?.trim().orEmpty()
+        val suggested = if (title.isNotEmpty() && title.length <= 20) title else ShortcutStore.nameFromUrl(url)
+        showTextDialog("Nome del riquadro", null, suggested, InputType.TYPE_CLASS_TEXT) { text ->
+            ShortcutStore.deleteIcon(this, shortcuts[index]?.icon)
+            shortcuts[index] = Shortcut(text.ifBlank { ShortcutStore.nameFromUrl(url) }, url)
+            lastTile = index
+            saveAndRender()
+            showToast("Aggiunto alla home")
+            fetchIcon(index, url)
+        }
+    }
+
+    private fun fetchIcon(index: Int, url: String) {
+        val host = Uri.parse(url).host
+        val fallback = if (host != null && host == lastIconHost) lastIcon else null
+        IconFetcher.fetch(this, url, fallback) { name ->
+            val cur = shortcuts[index]
+            if (name == null) return@fetch
+            if (cur == null || cur.url != url || isFinishing) {
+                ShortcutStore.deleteIcon(this, name)
+                return@fetch
+            }
+            ShortcutStore.deleteIcon(this, cur.icon)
+            shortcuts[index] = cur.copy(icon = name)
+            saveAndRender()
+        }
+    }
+
+    private fun saveAndRender() {
+        ShortcutStore.save(this, shortcuts)
+        home.render(shortcuts)
     }
 
     // ---------------------------------------------------------------- cursore
@@ -350,7 +597,7 @@ class MainActivity : Activity() {
     }
 
     private fun showCursor() {
-        if (customView != null) return
+        if (customView != null || isHomeVisible()) return
         cursor.show()
         handler.removeCallbacks(hideCursorRunnable)
         handler.postDelayed(hideCursorRunnable, CURSOR_HIDE_MS)
@@ -484,19 +731,19 @@ class MainActivity : Activity() {
             "Versione desktop dei siti: DISATTIVA"
         }
         val items = arrayOf(
-            "Vai alla pagina iniziale",
+            "Torna alla home",
             "Ricarica",
-            "Imposta pagina iniziale…",
+            "Aggiungi questa pagina alla home",
             desktopLabel,
             "Esci"
         )
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        dialogBuilder()
             .setTitle(webView.title?.takeIf { it.isNotBlank() } ?: getString(R.string.app_name))
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> goHome()
+                    0 -> showHome()
                     1 -> webView.reload()
-                    2 -> showHomeDialog(firstRun = false)
+                    2 -> addCurrentPageToHome()
                     3 -> {
                         Prefs.setDesktopMode(prefs, !Prefs.desktopMode(prefs))
                         applyUserAgent()
@@ -508,17 +755,21 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun goHome() {
-        val home = Prefs.homeUrl(prefs)
-        if (home == null) showHomeDialog(firstRun = true) else webView.loadUrl(home)
-    }
+    private fun dialogBuilder() = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
 
-    private fun showHomeDialog(firstRun: Boolean) {
+    /** Finestra con un campo di testo; [onOk] riceve il testo già ripulito dagli spazi. */
+    private fun showTextDialog(
+        title: String,
+        message: String?,
+        initial: String,
+        type: Int,
+        onOk: (String) -> Unit
+    ) {
         val input = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            inputType = type
             imeOptions = EditorInfo.IME_ACTION_DONE
             setSingleLine(true)
-            setText(Prefs.homeUrl(prefs) ?: Prefs.DEFAULT_HOME)
+            setText(initial)
             setSelection(text.length)
         }
         val pad = (20 * resources.displayMetrics.density).toInt()
@@ -526,30 +777,13 @@ class MainActivity : Activity() {
             setPadding(pad, pad / 2, pad, 0)
             addView(input)
         }
-
-        val builder = AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Pagina iniziale")
-            .setMessage("Indirizzo da aprire all'avvio (es. raiplay.it)")
+        val b = dialogBuilder()
+            .setTitle(title)
             .setView(container)
-            .setPositiveButton("Salva") { _, _ ->
-                val url = Prefs.normalizeUrl(input.text.toString()) ?: Prefs.DEFAULT_HOME
-                Prefs.setHomeUrl(prefs, url)
-                webView.loadUrl(url)
-            }
-
-        val current = webView.url
-        if (firstRun) {
-            builder.setCancelable(false)
-        } else {
-            builder.setNegativeButton("Annulla", null)
-            if (current != null && current.startsWith("http")) {
-                builder.setNeutralButton("Usa pagina attuale") { _, _ ->
-                    Prefs.setHomeUrl(prefs, current)
-                    showToast("Pagina iniziale salvata")
-                }
-            }
-        }
-        builder.show()
+            .setPositiveButton("Salva") { _, _ -> onOk(input.text.toString().trim()) }
+            .setNegativeButton("Annulla", null)
+        if (message != null) b.setMessage(message)
+        b.show()
     }
 
     // ---------------------------------------------------------------- utilità
@@ -578,6 +812,7 @@ class MainActivity : Activity() {
         private const val LONG_PRESS_REPEATS = 12   // ~0,6 s tenendo premuto OK
         private const val SCROLL_FACTOR = 2.5f
         private const val CURSOR_HIDE_MS = 5000L
+        private const val URL_INPUT = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
 
         /** Vedi scrollAtCursor. Restituisce 'el' | 'center' | 'page' | 'big' | 'none'. */
         private val SCROLL_JS = """
